@@ -1181,7 +1181,7 @@ def lokr_detected(header_infos):
 class Krea2MergerGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("Krea2 SVD LoRA Merger")
+        self.root.title("Krea2 LoRA Workbench")
         self.root.geometry("900x860")
         self.root.minsize(760, 700)
 
@@ -1709,6 +1709,13 @@ class Krea2MergerGUI:
         self.status.set("Cancellation requested; waiting for the current step to finish…")
 
     def on_close(self):
+        if self.task_gate is not None and self.task_gate.busy and self.task_gate.owner != "merger":
+            messagebox.showinfo(
+                "LoRA operation is running",
+                "Wait for the active LoRA Tools operation to finish before closing the workbench.",
+                parent=self.root,
+            )
+            return
         if self.running:
             if not messagebox.askokcancel(
                 "Merger is running",
