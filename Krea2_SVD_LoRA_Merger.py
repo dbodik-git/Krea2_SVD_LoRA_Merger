@@ -1209,11 +1209,13 @@ class Krea2MergerGUI:
         self.msg_queue = queue.Queue()
 
         self._build_ui()
+        if self.task_gate is not None:
+            self.task_gate.subscribe(self._sync_task_gate)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(50, self._poll_queue)
 
     def _build_ui(self):
-        outer = ttk.Frame(self.root, padding=12)
+        outer = ttk.Frame(self.parent, padding=12)
         outer.pack(fill=tk.BOTH, expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(0, weight=3)
@@ -1626,6 +1628,12 @@ class Krea2MergerGUI:
             no_forge_json=not self.write_json.get(),
         )
 
+    def _sync_task_gate(self, owner=None):
+        if not hasattr(self, "run_button"):
+            return
+        blocked = self.running or (owner is not None and owner != "merger")
+        self.run_button.configure(state="disabled" if blocked else "normal")
+
     def start_merge(self):
         if self.running:
             return
@@ -1633,6 +1641,9 @@ class Krea2MergerGUI:
             args = self.validate_and_build_args()
         except Exception as exc:
             messagebox.showerror("Check settings", str(exc), parent=self.root)
+            return
+        if self.task_gate is not None and not self.task_gate.acquire("merger"):
+            messagebox.showinfo("Busy", "Another LoRA operation is already running. Wait for it to finish.", parent=self.root)
             return
         self.running = True
         self.cancel_event.clear()
@@ -1660,6 +1671,8 @@ class Krea2MergerGUI:
 
     def finish_run(self, returncode, extra):
         self.running = False
+        if self.task_gate is not None:
+            self.task_gate.release("merger")
         if self.closing:
             try:
                 self.root.destroy()
@@ -1670,7 +1683,7 @@ class Krea2MergerGUI:
         self.cancel_button.configure(state="disabled")
         if extra.strip():
             self.append_log(extra.rstrip())
-        self.run_button.configure(state="normal")
+        self._sync_task_gate()
         if returncode == 2:
             self.status.set("Cancelled.")
         elif returncode == 0:
@@ -1722,7 +1735,20 @@ def launch_gui():
     else:
         print("Tip: pip install ttkbootstrap for a modern look (using plain ttk for now).", file=sys.stderr)
         root = tk.Tk()
-    Krea2MergerGUI(root)
+
+    # One Tk root and one task gate for every heavy LoRA operation.
+    from lora_tools_tab import LoRAToolsTab, TaskGate
+    root.title("Krea2 LoRA Workbench")
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill=tk.BOTH, expand=True)
+    merger_tab = ttk.Frame(notebook)
+    tools_tab = ttk.Frame(notebook)
+    notebook.add(merger_tab, text="LoRA Merger")
+    notebook.add(tools_tab, text="LoRA Tools")
+
+    task_gate = TaskGate()
+    Krea2MergerGUI(root, parent=merger_tab, task_gate=task_gate)
+    LoRAToolsTab(tools_tab, task_gate)
     root.mainloop()
 
 
