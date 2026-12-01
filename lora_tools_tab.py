@@ -1,6 +1,6 @@
 """Tkinter UI for Krea2 LoRA analysis, SVD resizing and structural stripping.
 
-This module deliberately imports only the standalone processing core. It has
+This module deliberately imports only standalone processing modules. It has
 no dependency on Forge Neo, Gradio, or Forge's Python modules.
 """
 import os
@@ -12,11 +12,11 @@ from tkinter import ttk, filedialog, messagebox
 
 from forge_neo_lora_core import (
     analyze_krea2_lora,
-    inspect_svd_krea2_lora,
     strip_krea2_lora,
     svd_resize_krea2_lora,
     KREA2_LORA_PROFILES,
 )
+from svd_rank_advisor import analyze_svd_rank_profile
 
 
 class TaskGate:
@@ -109,7 +109,7 @@ class LoRAToolsTab:
                   wraplength=650).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
         svd_actions = ttk.Frame(svd)
         svd_actions.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.inspect_button = ttk.Button(svd_actions, text="Inspect / Analyze", command=self._analyze_svd)
+        self.inspect_button = ttk.Button(svd_actions, text="Analyze & recommend rank", command=self._analyze_svd)
         self.inspect_button.pack(side=tk.LEFT)
         self.svd_button = ttk.Button(svd_actions, text="Run SVD Resize", command=self._run_svd)
         self.svd_button.pack(side=tk.LEFT, padx=8)
@@ -213,7 +213,12 @@ class LoRAToolsTab:
                     self.progress.stop()
                     self.gate.release(self.owner)
                     self.status.set("Finished." if item[1] else "Failed.")
-                    self._append(item[2])
+                    result = item[2]
+                    if item[1] and isinstance(result, dict) and "recommended_rank" in result:
+                        self.rank.set(str(result["recommended_rank"]))
+                        self._append(result["report"])
+                    else:
+                        self._append(result)
         except queue.Empty:
             pass
         except tk.TclError:
@@ -226,13 +231,50 @@ class LoRAToolsTab:
         except Exception as exc:
             messagebox.showerror("Input", str(exc), parent=self.parent)
             return
+
         def work(log):
-            info = inspect_svd_krea2_lora(path)
-            report = (f"SVD inspection\nLayout: {info['layout']}\nRank: {info['rank']}\n"
-                      f"A/B pairs: {len(info['pairs'])}\nAlpha: {info['alpha']}\nDtypes: {info['dtypes']}")
-            log(report)
-            return report
-        self._start("Inspecting LoRA for SVD", work)
+            info = analyze_svd_rank_profile(path, device="cpu", log=log)
+            energy = info["energy_pct_by_rank"]
+            balanced = info["recommendations"]["Balanced"]
+            lines = [
+                "Krea2 SVD READY", "=" * 72,
+                f"Pairs: {info['pairs']}",
+                f"Source rank: {info['source_rank']}",
+                f"Layout: {info['layout']}",
+                f"Compute device: {info['device']}",
+                "",
+                "Recommended ranks:",
+            ]
+            for label, rank in (
+                ("Aggressive (>=95% energy)", info["recommendations"]["Aggressive"]),
+                ("Balanced   (>=98% energy)", balanced),
+                ("Conservative (>=99% energy)", info["recommendations"]["Conservative"]),
+            ):
+                size = info["estimated_sizes"].get(rank, info["original_size"])
+                lines.append(f"  {label}: r{rank} — {energy[rank]:.2f}% energy — ~{size / (1024 * 1024):.2f} MiB")
+            lines.extend([
+                "",
+                f"★ Recommended SVD rank: r{balanced}",
+                "  Target: >=98% global SVD energy retained.",
+                f"  Target rank field will be set to r{balanced}.",
+                "",
+                "Rank profile:",
+            ])
+            for rank in info["ranks"]:
+                marker = "  ★" if rank == balanced else "   "
+                size = info["estimated_sizes"][rank]
+                reduction = 100.0 * (1.0 - size / info["original_size"]) if info["original_size"] else 0.0
+                lines.append(
+                    f"{marker} r{rank:<2}  {energy[rank]:6.2f}% energy   ~{size / (1024 * 1024):7.2f} MiB   ({reduction:5.1f}% smaller)"
+                )
+            lines.extend([
+                "",
+                "Note: energy is a global SVD metric; visual A/B testing still wins.",
+                "Aggressive = smaller file, Balanced = default sweet spot, Conservative = safer fidelity.",
+            ])
+            return {"recommended_rank": balanced, "report": "\n".join(lines)}
+
+        self._start("Analyzing SVD rank profile (CPU)", work)
 
     def _analyze_strip(self):
         try:
@@ -253,11 +295,13 @@ class LoRAToolsTab:
         except Exception as exc:
             messagebox.showerror("SVD settings", str(exc), parent=self.parent)
             return
+
         def work(log):
             status, output = svd_resize_krea2_lora(
                 path, rank, alpha_mode=alpha, dry_run=dry, output_suffix=suffix,
                 log=log, device="cpu")
             return status
+
         self._start("Running CPU SVD Resize", work)
 
     def _run_strip(self):
@@ -273,11 +317,13 @@ class LoRAToolsTab:
         except Exception as exc:
             messagebox.showerror("Stripper settings", str(exc), parent=self.parent)
             return
+
         def work(log):
             status, output = strip_krea2_lora(
                 path, output_suffix=suffix, risk_threshold_pct=threshold,
                 dry_run=dry, profile=profile, log=log)
             return status
+
         self._start("Running Structural Stripper (CPU)", work)
 
     def _on_gate(self, owner):
