@@ -79,7 +79,7 @@ class LoRAToolsTab:
         root = ttk.Frame(self.parent, padding=12)
         root.pack(fill=tk.BOTH, expand=True)
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(4, weight=1)
+        root.rowconfigure(3, weight=1)
 
         file_box = ttk.LabelFrame(root, text="Krea2 LoRA file", padding=8)
         file_box.grid(row=0, column=0, sticky="ew", pady=(0, 8))
