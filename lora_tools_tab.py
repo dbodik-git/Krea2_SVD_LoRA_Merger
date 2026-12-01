@@ -121,8 +121,14 @@ class LoRAToolsTab:
         ttk.Entry(strip, textvariable=self.strip_suffix, width=24).grid(row=1, column=1, sticky="w", padx=8)
         ttk.Label(strip, text="Risk threshold (% kept bytes):").grid(row=2, column=0, sticky="w", pady=4)
         ttk.Entry(strip, textvariable=self.risk_threshold, width=10).grid(row=2, column=1, sticky="w", padx=8)
-        self.strip_button = ttk.Button(strip, text="Run Structural Stripper", command=self._run_strip)
-        self.strip_button.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        strip_actions = ttk.Frame(strip)
+        strip_actions.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.strip_button = ttk.Button(strip_actions, text="Run Structural Stripper", command=self._run_strip)
+        self.strip_button.pack(side=tk.LEFT)
+        self.analyze_strip_button = ttk.Button(strip_actions, text="Analyze structure", command=self._analyze_strip)
+        self.analyze_strip_button.pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(strip, text="Analysis and stripping share the same task lock as the Merger tab.",
+                  wraplength=650).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         options = ttk.Frame(root)
         options.grid(row=2, column=0, sticky="ew", pady=(0, 8))
@@ -131,14 +137,8 @@ class LoRAToolsTab:
         self.progress.pack(side=tk.RIGHT, padx=8)
         ttk.Label(options, textvariable=self.status).pack(side=tk.RIGHT)
 
-        actions = ttk.Frame(root)
-        actions.grid(row=3, column=0, sticky="ew", pady=(0, 6))
-        self.analyze_strip_button = ttk.Button(actions, text="Analyze structure", command=self._analyze_strip)
-        self.analyze_strip_button.pack(side=tk.LEFT)
-        ttk.Label(actions, text="All operations share one task lock with the Merger tab.").pack(side=tk.LEFT, padx=12)
-
         log_box = ttk.LabelFrame(root, text="LoRA Tools log", padding=6)
-        log_box.grid(row=4, column=0, sticky="nsew")
+        log_box.grid(row=3, column=0, sticky="nsew")
         log_box.rowconfigure(0, weight=1)
         log_box.columnconfigure(0, weight=1)
         self.log = tk.Text(log_box, wrap="word", height=12, state="disabled")
