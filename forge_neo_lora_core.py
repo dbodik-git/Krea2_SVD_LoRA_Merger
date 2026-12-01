@@ -66,12 +66,16 @@ def _save_atomic(tensors, output_path, metadata):
             saved_keys = set(check.keys())
         if saved_keys != set(tensors):
             raise RuntimeError("Serialized keys differ from in-memory keys; output not written.")
-        # Publish atomically without replacing an existing destination. A
-        # hard link is created in the same directory/filesystem, and fails
-        # with FileExistsError if another process won the race. Do not fall
-        # back to os.replace(): that would reintroduce an overwrite window.
-        os.link(temp, output_path)
-        os.unlink(temp)
+        # Publish atomically without replacing an existing destination.
+        # On Windows, os.rename() is atomic on the same volume and raises if
+        # the destination already exists (also works on ordinary SMB shares).
+        # POSIX rename may replace an existing file, so use link/unlink there:
+        # link creation is atomic and fails if another process won the race.
+        if os.name == "nt":
+            os.rename(temp, output_path)
+        else:
+            os.link(temp, output_path)
+            os.unlink(temp)
         temp = None
     finally:
         if temp is not None and os.path.exists(temp):
