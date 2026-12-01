@@ -164,6 +164,10 @@ class LoRAToolsTab:
 
     def _safe_output(self, source, suffix):
         suffix = (suffix or "").strip() or "_output"
+        if any(char in suffix for char in '\\/:*?"<>|'):
+            raise ValueError("Output suffix may contain only filename characters, not path separators or reserved symbols.")
+        if ".." in suffix:
+            raise ValueError("Output suffix must not contain '..'.")
         if not suffix.startswith("_"):
             suffix = "_" + suffix
         output = os.path.splitext(source)[0] + suffix + ".safetensors"
