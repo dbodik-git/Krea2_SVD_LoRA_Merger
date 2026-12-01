@@ -59,6 +59,10 @@ def analyze_svd_rank_profile(model_path, device="cpu", log=lambda _message: None
             for processed, (a_key, b_key) in enumerate(pairs, start=1):
                 a_orig = f.get_tensor(a_key)
                 b_orig = f.get_tensor(b_key)
+                if not torch.isfinite(a_orig).all().item():
+                    raise RuntimeError(f"Non-finite values (NaN/Inf) found in {a_key}; rank analysis aborted.")
+                if not torch.isfinite(b_orig).all().item():
+                    raise RuntimeError(f"Non-finite values (NaN/Inf) found in {b_key}; rank analysis aborted.")
                 source_ab_bytes += a_orig.nelement() * a_orig.element_size()
                 source_ab_bytes += b_orig.nelement() * b_orig.element_size()
                 target_bytes_per_rank += (a_orig.shape[1] + b_orig.shape[0]) * a_orig.element_size()
