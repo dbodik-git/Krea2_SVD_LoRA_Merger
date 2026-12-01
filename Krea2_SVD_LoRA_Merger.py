@@ -1179,8 +1179,10 @@ def lokr_detected(header_infos):
 
 
 class Krea2MergerGUI:
-    def __init__(self, root):
+    def __init__(self, root, parent=None, task_gate=None):
         self.root = root
+        self.parent = parent or root
+        self.task_gate = task_gate
         self.root.title("Krea2 LoRA Workbench")
         self.root.geometry("900x860")
         self.root.minsize(760, 700)
