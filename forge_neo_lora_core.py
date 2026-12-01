@@ -1,3 +1,5 @@
+"""Standalone Krea2 LoRA processing core.\n\nVendored from https://github.com/dbodik-git/forge-neo-krea2-lora-tools/.\n"""
+
 import os
 import gc
 from collections import Counter
