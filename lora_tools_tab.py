@@ -87,8 +87,10 @@ class LoRAToolsTab:
         file_box = ttk.LabelFrame(root, text="Krea2 LoRA file", padding=8)
         file_box.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         file_box.columnconfigure(0, weight=1)
-        ttk.Entry(file_box, textvariable=self.input_path).grid(row=0, column=0, sticky="ew")
-        ttk.Button(file_box, text="Browse…", command=self._browse).grid(row=0, column=1, padx=(8, 0))
+        self.path_entry = ttk.Entry(file_box, textvariable=self.input_path)
+        self.path_entry.grid(row=0, column=0, sticky="ew")
+        self.browse_button = ttk.Button(file_box, text="Browse…", command=self._browse)
+        self.browse_button.grid(row=0, column=1, padx=(8, 0))
         ttk.Label(file_box, text="The original file is never selected as an output. Existing output files are protected.",
                   wraplength=760).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
@@ -376,7 +378,10 @@ class LoRAToolsTab:
     def _on_gate(self, owner):
         available = owner is None
         state = "normal" if available else "disabled"
-        for widget in (self.inspect_button, self.svd_button, self.strip_button, self.analyze_strip_button):
+        for widget in (
+            self.inspect_button, self.svd_button, self.strip_button,
+            self.analyze_strip_button, self.path_entry, self.browse_button,
+        ):
             widget.configure(state=state)
         self.apply_button.configure(state="normal" if available and self.recommended_rank else "disabled")
         if owner and owner != self.owner:
