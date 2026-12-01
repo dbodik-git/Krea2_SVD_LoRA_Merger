@@ -66,9 +66,12 @@ def _save_atomic(tensors, output_path, metadata):
             saved_keys = set(check.keys())
         if saved_keys != set(tensors):
             raise RuntimeError("Serialized keys differ from in-memory keys; output not written.")
-        if os.path.exists(output_path):
-            raise FileExistsError(f"Output appeared during processing; not overwritten:\n{output_path}")
-        os.replace(temp, output_path)
+        # Publish atomically without replacing an existing destination. A
+        # hard link is created in the same directory/filesystem, and fails
+        # with FileExistsError if another process won the race. Do not fall
+        # back to os.replace(): that would reintroduce an overwrite window.
+        os.link(temp, output_path)
+        os.unlink(temp)
         temp = None
     finally:
         if temp is not None and os.path.exists(temp):
@@ -504,8 +507,25 @@ def inspect_svd_krea2_lora(model_path):
                     f"Unsupported LoRA pair shapes: {a_key}: {a_shape}, "
                     f"{b_key}: {b_shape}"
                 )
+            a_dtype = str(a_slice.get_dtype()).replace("torch.", "").upper()
+            b_dtype = str(b_slice.get_dtype()).replace("torch.", "").upper()
+            supported_float_dtypes = {
+                "F64", "F32", "F16", "BF16",
+                "FLOAT64", "FLOAT32", "FLOAT16", "BFLOAT16",
+            }
+            if a_dtype not in supported_float_dtypes or b_dtype not in supported_float_dtypes:
+                raise RuntimeError(
+                    f"SVD Resize requires floating-point A/B tensors; got "
+                    f"{a_key}: {a_dtype}, {b_key}: {b_dtype}. "
+                    "Convert integer/quantized LoRAs to a supported floating dtype first."
+                )
+            if a_dtype != b_dtype:
+                raise RuntimeError(
+                    f"SVD Resize requires matching A/B dtypes; got {a_dtype} and {b_dtype} "
+                    f"for {a_key} / {b_key}."
+                )
             ranks.append(int(a_shape[0]))
-            dtypes[str(a_slice.get_dtype()).replace('torch.', '')] += 1
+            dtypes[a_dtype] += 1
 
     if len(set(ranks)) != 1:
         raise RuntimeError(f"Mixed LoRA ranks are not supported by this SVD resizer: {sorted(set(ranks))}")
@@ -652,6 +672,10 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
                 original_dtype = a_orig.dtype
                 if a_orig.ndim != 2 or b_orig.ndim != 2 or a_orig.shape[0] != b_orig.shape[1]:
                     raise RuntimeError(f"Unsupported pair shapes: {a_key}: {tuple(a_orig.shape)}, {b_key}: {tuple(b_orig.shape)}")
+                if not torch.isfinite(a_orig).all().item():
+                    raise RuntimeError(f"Non-finite values (NaN/Inf) found in {a_key}; refusing to resize.")
+                if not torch.isfinite(b_orig).all().item():
+                    raise RuntimeError(f"Non-finite values (NaN/Inf) found in {b_key}; refusing to resize.")
                 alpha_key, alpha_value = pair_alphas[a_key]
                 scale = scales[a_key]
 
@@ -673,6 +697,11 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
                         # Layer smaller than the target rank: zero-pad so every layer has rank target_rank.
                         b_new = torch.cat([b_new, b_new.new_zeros((b_new.shape[0], target_rank - r))], dim=1)
                         a_new = torch.cat([a_new, a_new.new_zeros((target_rank - r, a_new.shape[1]))], dim=0)
+
+                if not torch.isfinite(a_new).all().item() or not torch.isfinite(b_new).all().item():
+                    raise RuntimeError(
+                        f"SVD produced NaN/Inf values for {a_key} / {b_key}; refusing to save output."
+                    )
 
                 # Energy of the (scaled) delta, so layers with different alpha are weighted correctly.
                 s2 = s.square()
