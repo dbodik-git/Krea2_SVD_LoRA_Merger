@@ -24,7 +24,7 @@ Typical use: you have three Krea2 LoRAs (a style, a character, a detail LoRA) an
 - **LoRA Tools** includes SVD Resize, structural stripping, and analysis. It imports the standalone processing core from `forge_neo_lora_core.py`; no Forge Neo or Gradio modules are required.
 - **Serialized work:** a shared task gate prevents two memory-heavy operations from running simultaneously. The active job is allowed to finish before the window can close.
 - **CPU-first SVD:** the integrated SVD resizer explicitly selects CPU, avoiding CUDA / VRAM use by default.
-- **Output protection:** LoRA Tools refuses to overwrite an existing output and never uses the selected source path as its output.
+- **Output protection:** LoRA Tools never uses the selected source path as its output and refuses to overwrite an existing file. The processing core enforces this itself (not only the window): it checks before any heavy work, writes to a temporary file, verifies the saved keys and only then moves it into place, so a failed save leaves no partial output.
 - **Memory note:** the structural stripper and SVD resizer materialize output tensors in RAM. Large LoRAs can require substantial memory; close other memory-heavy applications and process one file at a time.
   
 <img width="918" height="1043" alt="Screen-2026-11-25_15-13-31" src="https://github.com/user-attachments/assets/c51c3b02-0705-41dd-9b33-5dab02291963" />
@@ -69,11 +69,16 @@ Use the theme selector in the bottom-right corner to change the look. The defaul
 
 #### LoRA Tools
 
-Select a `.safetensors` file at the top, then use one of the two inner tabs:
+Select a `.safetensors` file at the top, then use one of the two inner tabs (each has its own analysis button):
 
-- **SVD Resize:** inspect the Krea2 layout and rank, then choose a target rank and alpha handling. The integrated UI always passes `device="cpu"`; it does not use CUDA. The default output suffix is `_SVD_r{rank}`.
+- **SVD Resize:** inspect the Krea2 layout and rank, then choose a target rank and alpha handling. The integrated UI always passes `device="cpu"`; it does not use CUDA. The default output suffix is `_SVD_r{rank}`. The target rank must not exceed the source rank, and files with unpaired `lora_A`/`lora_B` tensors are refused. **Analyze & recommend rank** never changes the rank field by itself: press **Apply recommended rank** to use the suggestion. Its energy figures weight every layer by its real update `(alpha/rank)·B@A`.
+  - **Alpha handling** (the LoRA's effective update is `(alpha/rank)·B@A`):
+    - `match_rank` (default): the source scale `alpha/rank` is folded into the new `B` and alpha is set to the new rank. Strength is preserved for any source alpha.
+    - `keep_ratio`: factors stay unscaled and alpha is multiplied by `new_rank/source_rank`, so `alpha/rank` is unchanged. Strength is preserved.
+    - `preserve_alpha`: the alpha number is kept, so `alpha/rank` changes and the strength changes by `source_rank/target_rank`. The run log states this factor.
+    - Per-module `.alpha` / `.lora_alpha` tensors are rewritten consistently with the chosen mode; without them, `ss_network_alpha` metadata (or alpha = rank) is used.
 - **Structural Stripper:** choose one of the available Krea2 profiles (Max, Balanced, Compact, or Light), then run the stripper. The default suffix is `_stripped`.
-- **Analyze:** inspect the tensor groups, dtypes, sizes, rank and metadata without writing a new file.
+- **Analyze structure** (Structural Stripper tab): inspect the tensor groups, dtypes, sizes, rank and metadata without writing a new file.
 - **Dry run:** enable the shared dry-run checkbox to estimate / validate an operation without creating an output.
 
 The integrated tools are based on `forge_neo_lora_core.py`, not the Forge Neo / Gradio script adapter. They run in a worker thread and stream messages to the LoRA Tools log. A shared task lock serializes operations across both main tabs. The LoRA Tools tab currently has no force-stop button; let an active operation finish before closing the workbench.

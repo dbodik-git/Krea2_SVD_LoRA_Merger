@@ -14,6 +14,7 @@ from forge_neo_lora_core import (
     analyze_krea2_lora,
     strip_krea2_lora,
     svd_resize_krea2_lora,
+    inspect_svd_krea2_lora,
     KREA2_LORA_PROFILES,
 )
 from svd_rank_advisor import analyze_svd_rank_profile
@@ -60,6 +61,7 @@ class LoRAToolsTab:
         self.owner = "lora-tools"
         self.messages = queue.Queue()
         self.running = False
+        self.recommended_rank = None      # set by "Analyze & recommend rank"; applied only on request
 
         self.input_path = tk.StringVar()
         self.rank = tk.StringVar(value="16")
@@ -73,6 +75,7 @@ class LoRAToolsTab:
 
         self._build()
         self.gate.subscribe(self._on_gate)
+        self.input_path.trace_add("write", lambda *_: self._reset_recommendation())
         self.parent.after(80, self._poll)
 
     def _build(self):
@@ -101,16 +104,21 @@ class LoRAToolsTab:
         ttk.Label(svd, text="Target rank:").grid(row=0, column=0, sticky="w", pady=4)
         ttk.Spinbox(svd, from_=1, to=4096, textvariable=self.rank, width=9).grid(row=0, column=1, sticky="w", padx=8)
         ttk.Label(svd, text="Alpha metadata:").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Combobox(svd, textvariable=self.alpha_mode, values=("match_rank", "preserve_alpha"),
+        ttk.Combobox(svd, textvariable=self.alpha_mode, values=("match_rank", "keep_ratio", "preserve_alpha"),
                      state="readonly", width=18).grid(row=1, column=1, sticky="w", padx=8)
         ttk.Label(svd, text="Output suffix (optional):").grid(row=2, column=0, sticky="w", pady=4)
         ttk.Entry(svd, textvariable=self.svd_suffix, width=24).grid(row=2, column=1, sticky="w", padx=8)
-        ttk.Label(svd, text="Compute device: CPU (fixed default; does not use VRAM).",
-                  wraplength=650).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
+        ttk.Label(svd, text="Compute device: CPU (fixed default; does not use VRAM).\n"
+                            "Alpha: match_rank and keep_ratio keep the LoRA's strength (alpha/rank is carried over); "
+                            "preserve_alpha keeps the alpha number but changes the strength.",
+                  wraplength=650, justify="left").grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
         svd_actions = ttk.Frame(svd)
         svd_actions.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.inspect_button = ttk.Button(svd_actions, text="Analyze & recommend rank", command=self._analyze_svd)
         self.inspect_button.pack(side=tk.LEFT)
+        self.apply_button = ttk.Button(svd_actions, text="Apply recommended rank", command=self._apply_recommended,
+                                       state="disabled")
+        self.apply_button.pack(side=tk.LEFT, padx=(8, 0))
         self.svd_button = ttk.Button(svd_actions, text="Run SVD Resize", command=self._run_svd)
         self.svd_button.pack(side=tk.LEFT, padx=8)
 
@@ -146,6 +154,27 @@ class LoRAToolsTab:
         scroll = ttk.Scrollbar(log_box, orient="vertical", command=self.log.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.log.configure(yscrollcommand=scroll.set)
+        self._style_native_widgets()
+        # ttk sends <<ThemeChanged>> to every widget when the theme is switched in the Merger tab;
+        # recolour a little later so the new theme's colours are certainly in place.
+        self.log.bind("<<ThemeChanged>>", lambda _event: self.parent.after(50, self._style_native_widgets))
+
+    def _style_native_widgets(self):
+        """tk.Text is not themed by ttk: colour the log like the Merger tab's "Run log".
+
+        Only applies with ttkbootstrap (the root window then carries ``style.colors``); with plain ttk
+        the Merger tab leaves its log untouched as well, so both tabs stay consistent.
+        """
+        try:
+            colors = self.parent.winfo_toplevel().style.colors
+            self.log.configure(
+                bg=colors.inputbg, fg=colors.inputfg, insertbackground=colors.inputfg,
+                relief="flat", borderwidth=0, highlightthickness=1,
+                highlightbackground=colors.border, highlightcolor=colors.primary,
+                font=("Consolas", 9),
+            )
+        except Exception:
+            pass  # purely cosmetic; never block the GUI
 
     def _browse(self):
         path = filedialog.askopenfilename(
@@ -215,15 +244,19 @@ class LoRAToolsTab:
                     self.status.set("Finished." if item[1] else "Failed.")
                     result = item[2]
                     if item[1] and isinstance(result, dict) and "recommended_rank" in result:
-                        self.rank.set(str(result["recommended_rank"]))
+                        self.recommended_rank = int(result["recommended_rank"])
                         self._append(result["report"])
+                        self._on_gate(self.gate.owner)   # enable "Apply recommended rank"
                     else:
                         self._append(result)
         except queue.Empty:
             pass
         except tk.TclError:
             return
-        self.parent.after(80, self._poll)
+        try:
+            self.parent.after(80, self._poll)
+        except tk.TclError:
+            pass   # window closed
 
     def _analyze_svd(self):
         try:
@@ -256,7 +289,7 @@ class LoRAToolsTab:
                 "",
                 f"★ Recommended SVD rank: r{balanced}",
                 "  Target: >=98% global SVD energy retained.",
-                f"  Target rank field will be set to r{balanced}.",
+                f"  Press 'Apply recommended rank' to put r{balanced} into the Target rank field.",
                 "",
                 "Rank profile:",
             ])
@@ -288,6 +321,11 @@ class LoRAToolsTab:
         try:
             path = self._path()
             rank = int(self.rank.get())
+            if rank < 1:
+                raise ValueError("Target rank must be at least 1.")
+            source_rank = inspect_svd_krea2_lora(path)["rank"]   # header only, instant
+            if rank > source_rank:
+                raise ValueError(f"Target rank {rank} is larger than the source rank {source_rank}.")
             suffix = self.svd_suffix.get().strip() or f"_SVD_r{rank}"
             self._safe_output(path, suffix)
             dry = self.dry_run.get()
@@ -326,10 +364,22 @@ class LoRAToolsTab:
 
         self._start("Running Structural Stripper (CPU)", work)
 
+    def _apply_recommended(self):
+        if self.recommended_rank:
+            self.rank.set(str(self.recommended_rank))
+
+    def _reset_recommendation(self):
+        """A recommendation belongs to one file; forget it when another file is chosen."""
+        self.recommended_rank = None
+        self._on_gate(self.gate.owner)
+
     def _on_gate(self, owner):
         available = owner is None
         state = "normal" if available else "disabled"
         for widget in (self.inspect_button, self.svd_button, self.strip_button, self.analyze_strip_button):
             widget.configure(state=state)
+        self.apply_button.configure(state="normal" if available and self.recommended_rank else "disabled")
         if owner and owner != self.owner:
             self.status.set(f"Busy: {owner}")
+        elif owner is None and str(self.status.get()).startswith("Busy:"):
+            self.status.set("Ready.")

@@ -2,6 +2,8 @@
 
 import os
 import gc
+import math
+import tempfile
 from collections import Counter
 
 import torch
@@ -34,6 +36,78 @@ KREA2_LORA_PROFILES = {
 
 def _noop_logger(_message):
     pass
+
+
+_A_SUFFIX = ".lora_A.weight"
+_ALPHA_SUFFIXES = (".alpha", ".lora_alpha")
+ALPHA_MODES = ("match_rank", "keep_ratio", "preserve_alpha")
+
+
+def _prepare_output(model_path, output_path, dry_run):
+    """Refuse the source path and (unless dry-run) any existing output, before heavy work."""
+    if os.path.normcase(os.path.abspath(output_path)) == os.path.normcase(os.path.abspath(model_path)):
+        raise ValueError("Output path must not be the source file.")
+    if not dry_run and os.path.exists(output_path):
+        raise FileExistsError(f"Output already exists; it will not be overwritten:\n{output_path}")
+
+
+def _save_atomic(tensors, output_path, metadata):
+    """Write to a temp file next to the output, check its keys, then move it into place.
+
+    A failed or interrupted save never leaves a partial file at output_path, and an
+    output that appeared in the meantime is not overwritten.
+    """
+    fd, temp = tempfile.mkstemp(prefix=os.path.basename(output_path) + ".", suffix=".tmp",
+                                dir=os.path.dirname(output_path) or ".")
+    os.close(fd)
+    try:
+        safetensors.torch.save_file(tensors, temp, metadata=metadata)
+        with safetensors.safe_open(temp, framework="pt", device="cpu") as check:
+            saved_keys = set(check.keys())
+        if saved_keys != set(tensors):
+            raise RuntimeError("Serialized keys differ from in-memory keys; output not written.")
+        if os.path.exists(output_path):
+            raise FileExistsError(f"Output appeared during processing; not overwritten:\n{output_path}")
+        os.replace(temp, output_path)
+        temp = None
+    finally:
+        if temp is not None and os.path.exists(temp):
+            os.remove(temp)
+
+
+def _fmt_alpha(value):
+    value = float(value)
+    return str(int(round(value))) if abs(value - round(value)) < 1e-9 else f"{value:.8g}"
+
+
+def read_pair_alphas(handle, pairs, metadata, source_rank):
+    """Alpha of every A/B pair: {a_key: (alpha_tensor_key_or_None, alpha_value)}.
+
+    A per-module ``.alpha`` / ``.lora_alpha`` tensor wins; otherwise the file-level
+    ``ss_network_alpha`` metadata; otherwise alpha = rank (scale 1).
+    """
+    try:
+        meta_alpha = float((metadata or {}).get("ss_network_alpha"))
+        if not math.isfinite(meta_alpha) or meta_alpha <= 0:
+            meta_alpha = float(source_rank)
+    except (TypeError, ValueError):
+        meta_alpha = float(source_rank)
+    keys = set(handle.keys())
+    result = {}
+    for a_key, _b_key in pairs:
+        stem = a_key[:-len(_A_SUFFIX)]
+        alpha_key = next((stem + suffix for suffix in _ALPHA_SUFFIXES if stem + suffix in keys), None)
+        if alpha_key is None:
+            result[a_key] = (None, meta_alpha)
+            continue
+        tensor = handle.get_tensor(alpha_key)
+        if tensor.numel() != 1:
+            raise RuntimeError(f"Alpha tensor must be a scalar: {alpha_key}")
+        value = float(tensor.float().reshape(-1)[0].item())
+        if not math.isfinite(value) or value <= 0:
+            raise RuntimeError(f"Invalid alpha value {value} at {alpha_key}.")
+        result[a_key] = (alpha_key, value)
+    return result
 
 
 def _mb(v):
@@ -269,6 +343,7 @@ def strip_krea2_lora(model_path, output_suffix=LORA_OUTPUT_SUFFIX, risk_threshol
                 strip_bytes += nbytes
             else:
                 keep_count += 1
+    output_path = os.path.splitext(model_path)[0] + suffix + '.safetensors'
     info = {
         "is_krea2": any(k.startswith(KREA2_LORA_SIGNATURE) for k in keys),
         "total_count": len(keys), "keep_count": keep_count, "strip_count": strip_count,
@@ -277,6 +352,7 @@ def strip_krea2_lora(model_path, output_suffix=LORA_OUTPUT_SUFFIX, risk_threshol
     if not info["is_krea2"]:
         return (f"Skipped (not Krea2 / no '{KREA2_LORA_SIGNATURE}' tensors found)\n"
                 f"Input: {os.path.basename(model_path)}\nOriginal size: {before_mb:.2f} MB\nNo output was created."), None
+    _prepare_output(model_path, output_path, dry_run)   # fail before any heavy work
     kept_pct = 100.0 * info["keep_bytes"] / info["total_bytes"] if info["total_bytes"] else 0.0
     risky = kept_pct < float(risk_threshold_pct)
     if profile_name.startswith(('Balanced', 'Compact')):
@@ -287,7 +363,6 @@ def strip_krea2_lora(model_path, output_suffix=LORA_OUTPUT_SUFFIX, risk_threshol
         return (f"Dry run OK (no file written)\nInput: {os.path.basename(model_path)}\nOriginal size: {before_mb:.2f} MB\n"
                 f"Would remove: {info['strip_count']} tensors\nWould keep: {info['keep_count']} tensors ({kept_pct:.2f}% of tensor bytes)\n"
                 f"Risk threshold: {float(risk_threshold_pct):.1f}%" + (" [!] HIGHER FIDELITY-LOSS RISK" if risky else "")), None
-    output_path = os.path.splitext(model_path)[0] + suffix + '.safetensors'
     kept_tensors = {}
     try:
         log("Stripping DIT/UNET tensors...")
@@ -308,7 +383,7 @@ def strip_krea2_lora(model_path, output_suffix=LORA_OUTPUT_SUFFIX, risk_threshol
         if not kept_tensors:
             raise RuntimeError("Refusing to save an empty LoRA: no tensors remain after stripping.")
         log(f"Saving: {output_path}")
-        safetensors.torch.save_file(kept_tensors, output_path, metadata=metadata)
+        _save_atomic(kept_tensors, output_path, metadata)
     finally:
         del kept_tensors
         gc.collect()
@@ -392,6 +467,14 @@ def inspect_svd_krea2_lora(model_path):
     if not pairs:
         raise RuntimeError("No lora_A/lora_B pairs were found.")
 
+    paired_keys = {k for pair in pairs for k in pair}
+    orphans = sorted(k for k in keys
+                     if k.endswith((".lora_A.weight", ".lora_B.weight")) and k not in paired_keys)
+    if orphans:
+        raise RuntimeError(
+            f"{len(orphans)} unpaired lora_A/lora_B tensors (for example {orphans[:3]}). "
+            "Refusing to resize a file whose A/B factors would end up with different ranks.")
+
     layout = _krea2_layout_for_pairs(pairs)
     if layout is None:
         raise RuntimeError(
@@ -448,10 +531,18 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
                            output_suffix=None, log=_noop_logger, device="auto"):
     """Truncate each Krea2 LoRA A/B pair with an efficient QR+small-SVD decomposition.
 
-    The calculation is performed in float32 on CPU and the resulting factors are cast
-    back to the original tensor dtype. With alpha_mode='match_rank', metadata alpha is
-    set to the new rank so alpha/r remains 1.0, matching the original rank-32/alpha-32
-    effective scale of the source LoRA.
+    The calculation is performed in float32 and the factors are cast back to the original
+    tensor dtype. The LoRA's effective update is ``(alpha / rank) * B @ A``; ``alpha_mode``
+    decides how that scale is carried over to the new rank:
+
+    * ``match_rank`` (default): the source scale alpha/rank is folded into the new B factor
+      and alpha is set to the new rank (scale 1). Strength is preserved for ANY source alpha.
+    * ``keep_ratio``: factors are left unscaled and alpha is multiplied by
+      new_rank / source_rank, so alpha/rank (and strength) is unchanged.
+    * ``preserve_alpha``: the alpha number is kept as is. Since alpha/rank then changes,
+      strength changes by a factor of source_rank / target_rank. Mostly useful for testing.
+
+    Per-module ``.alpha`` / ``.lora_alpha`` tensors are rewritten consistently with the mode.
     """
     model_path = os.path.abspath(model_path)
     if not os.path.isfile(model_path):
@@ -467,59 +558,81 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
         raise ValueError(f"Target rank must be between 1 and {source_rank}.")
     if target_rank == source_rank:
         log(f"Target rank equals source rank ({source_rank}); no dimensional reduction will occur.")
+    if alpha_mode not in ALPHA_MODES:
+        raise ValueError(f"Unknown alpha mode (expected one of {', '.join(ALPHA_MODES)}).")
 
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     if device not in ("cpu", "cuda"):
         raise ValueError("Device must be auto, cpu, or cuda.")
     if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested, but CUDA is not available in this Forge Python environment.")
-
-    before_bytes = os.path.getsize(model_path)
-    # Single pass computing both the source payload and the target-rank
-    # estimate, from header shape/dtype metadata only (get_slice(), not
-    # get_tensor()) -- this runs before dry-run and before the real SVD work
-    # even starts, so it shouldn't cost a full read of the source LoRA.
-    estimated_tensor_bytes = 0
-    source_tensor_bytes = 0
-    with safetensors.safe_open(model_path, framework="pt", device="cpu") as f:
-        for a_key, b_key in info["pairs"]:
-            a_slice = f.get_slice(a_key)
-            b_slice = f.get_slice(b_key)
-            a_shape = tuple(a_slice.get_shape())
-            b_shape = tuple(b_slice.get_shape())
-            _, dtype_bytes = _slice_dtype_and_itemsize(a_slice)
-            a_numel = a_shape[0] * a_shape[1]
-            b_numel = b_shape[0] * b_shape[1]
-            estimated_tensor_bytes += target_rank * (a_shape[1] + b_shape[0]) * dtype_bytes
-            source_tensor_bytes += a_numel * dtype_bytes + b_numel * dtype_bytes
-
-    original_alpha = info["alpha"]
-    if alpha_mode == "match_rank":
-        new_alpha = str(target_rank)
-        alpha_note = f"alpha={new_alpha} (effective alpha/r = 1.0; recommended)"
-    elif alpha_mode == "preserve_alpha":
-        new_alpha = str(original_alpha)
-        alpha_note = f"alpha={new_alpha} (metadata preserved; effective strength may change)"
-    else:
-        raise ValueError("Unknown alpha mode.")
+        raise RuntimeError("CUDA was requested, but CUDA is not available in this Python environment.")
 
     suffix = output_suffix or SVD_OUTPUT_SUFFIX.format(rank=target_rank)
     if not suffix.startswith('_'):
         suffix = '_' + suffix
     output_path = os.path.splitext(model_path)[0] + suffix + '.safetensors'
+    _prepare_output(model_path, output_path, dry_run)   # fail before any heavy work
+
+    before_bytes = os.path.getsize(model_path)
+    pairs = info["pairs"]
+    # Single header pass for the size estimate (get_slice, no payloads) plus the scalar alphas.
+    estimated_tensor_bytes = 0
+    source_tensor_bytes = 0
+    with safetensors.safe_open(model_path, framework="pt", device="cpu") as f:
+        for a_key, b_key in pairs:
+            a_slice = f.get_slice(a_key)
+            b_slice = f.get_slice(b_key)
+            a_shape = tuple(a_slice.get_shape())
+            b_shape = tuple(b_slice.get_shape())
+            _, dtype_bytes = _slice_dtype_and_itemsize(a_slice)
+            source_tensor_bytes += (a_shape[0] * a_shape[1] + b_shape[0] * b_shape[1]) * dtype_bytes
+            estimated_tensor_bytes += target_rank * (a_shape[1] + b_shape[0]) * dtype_bytes
+        pair_alphas = read_pair_alphas(f, pairs, info["metadata"], source_rank)
+
+    ratio = target_rank / source_rank
+    scales = {a_key: alpha / source_rank for a_key, (_k, alpha) in pair_alphas.items()}
+    lo, hi = min(scales.values()), max(scales.values())
+    scale_text = (f"{hi:.6g}" if hi - lo <= 1e-9 * max(1.0, hi) else f"{lo:.6g} .. {hi:.6g}")
+    has_alpha_tensors = any(k is not None for k, _v in pair_alphas.values())
+    try:
+        meta_alpha_src = float(info["alpha"])
+    except (TypeError, ValueError):
+        meta_alpha_src = float(source_rank)
+
+    fold_scale = alpha_mode == "match_rank"
+    if alpha_mode == "match_rank":
+        new_meta_alpha = float(target_rank)
+        alpha_note = (f"alpha={_fmt_alpha(new_meta_alpha)} (alpha/r = 1.0); source scale alpha/rank = {scale_text} "
+                      "is folded into the factors, so the LoRA strength is preserved")
+    elif alpha_mode == "keep_ratio":
+        new_meta_alpha = meta_alpha_src * ratio
+        alpha_note = (f"alpha scaled by {target_rank}/{source_rank} (metadata alpha={_fmt_alpha(new_meta_alpha)}); "
+                      f"alpha/rank stays {scale_text}, so the LoRA strength is preserved")
+    else:
+        new_meta_alpha = meta_alpha_src
+        alpha_note = (f"alpha={_fmt_alpha(new_meta_alpha)} kept as is (preserve_alpha); alpha/rank changes, so the "
+                      f"effective strength changes by x{source_rank / target_rank:.4g}")
+    if has_alpha_tensors:
+        alpha_note += "; per-module alpha tensors are rewritten accordingly"
 
     est_reduction = 100.0 * (1.0 - estimated_tensor_bytes / source_tensor_bytes) if source_tensor_bytes else 0.0
     log(f"Compute device: {device}")
-    log(f"Krea2 LoRA: {len(info['pairs'])} A/B pairs, source rank {source_rank} -> target rank {target_rank}")
+    log(f"Krea2 LoRA: {len(pairs)} A/B pairs, source rank {source_rank} -> target rank {target_rank}")
     log(f"Estimated tensor payload: {_mb(source_tensor_bytes):.2f} MiB -> {_mb(estimated_tensor_bytes):.2f} MiB ({est_reduction:.1f}% smaller; headers add a small amount)")
     log(alpha_note)
 
     if dry_run:
         return (f"Dry run OK (no file written)\nInput: {os.path.basename(model_path)}\n"
-                f"Rank: {source_rank} -> {target_rank}\nPairs: {len(info['pairs'])}\n"
+                f"Rank: {source_rank} -> {target_rank}\nPairs: {len(pairs)}\n"
                 f"Estimated tensor payload: {_mb(source_tensor_bytes):.2f} MiB -> {_mb(estimated_tensor_bytes):.2f} MiB\n"
                 f"Estimated tensor reduction: {est_reduction:.1f}%\n{alpha_note}"), None
+
+    handled_keys = set()
+    for a_key, b_key in pairs:
+        handled_keys.update((a_key, b_key))
+        if pair_alphas[a_key][0] is not None:
+            handled_keys.add(pair_alphas[a_key][0])
 
     out_tensors = {}
     total_energy = 0.0
@@ -529,16 +642,18 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
         with safetensors.safe_open(model_path, framework="pt", device="cpu") as f:
             metadata = dict(f.metadata() or {})
             for key in f.keys():
-                # Non-A/B tensors are copied untouched.
-                if key not in {p[0] for p in info["pairs"]} and key not in {p[1] for p in info["pairs"]}:
+                # Everything that is not an A/B pair (or its alpha) is copied untouched.
+                if key not in handled_keys:
                     out_tensors[key] = f.get_tensor(key)
 
-            for a_key, b_key in info["pairs"]:
+            for a_key, b_key in pairs:
                 a_orig = f.get_tensor(a_key)
                 b_orig = f.get_tensor(b_key)
                 original_dtype = a_orig.dtype
                 if a_orig.ndim != 2 or b_orig.ndim != 2 or a_orig.shape[0] != b_orig.shape[1]:
                     raise RuntimeError(f"Unsupported pair shapes: {a_key}: {tuple(a_orig.shape)}, {b_key}: {tuple(b_orig.shape)}")
+                alpha_key, alpha_value = pair_alphas[a_key]
+                scale = scales[a_key]
 
                 # QR+SVD avoids constructing the huge dense delta matrix B@A.
                 a = a_orig.to(device=device, dtype=torch.float32)
@@ -551,32 +666,43 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
                     r = min(target_rank, s.numel())
                     u_r = qb @ u[:, :r]
                     b_new = u_r * s[:r]
+                    if fold_scale and scale != 1.0:
+                        b_new = b_new * scale
                     a_new = vh[:r, :] @ qa.transpose(0, 1)
+                    if r < target_rank:
+                        # Layer smaller than the target rank: zero-pad so every layer has rank target_rank.
+                        b_new = torch.cat([b_new, b_new.new_zeros((b_new.shape[0], target_rank - r))], dim=1)
+                        a_new = torch.cat([a_new, a_new.new_zeros((target_rank - r, a_new.shape[1]))], dim=0)
 
-                # Numerical energy of the original delta matrix, represented by s.
+                # Energy of the (scaled) delta, so layers with different alpha are weighted correctly.
                 s2 = s.square()
-                total_energy += float(s2.sum().item())
-                kept_energy += float(s2[:r].sum().item())
+                total_energy += float(s2.sum().item()) * scale * scale
+                kept_energy += float(s2[:r].sum().item()) * scale * scale
 
                 out_tensors[b_key] = b_new.to(device='cpu', dtype=original_dtype).contiguous()
                 out_tensors[a_key] = a_new.to(device='cpu', dtype=original_dtype).contiguous()
+                if alpha_key is not None:
+                    if alpha_mode == "match_rank":
+                        new_alpha = float(target_rank)
+                    elif alpha_mode == "keep_ratio":
+                        new_alpha = alpha_value * ratio
+                    else:
+                        new_alpha = alpha_value
+                    alpha_src = f.get_tensor(alpha_key)
+                    alpha_dtype = alpha_src.dtype if alpha_src.is_floating_point() else torch.float32
+                    out_tensors[alpha_key] = torch.full(tuple(alpha_src.shape), new_alpha, dtype=alpha_dtype)
                 del a_orig, b_orig, a, b, qb, rb, qa, ra, core, u, s, vh, u_r, b_new, a_new
                 processed += 1
-                if processed == 1 or processed == len(info["pairs"]) or processed % 16 == 0:
-                    log(f"SVD progress: {processed}/{len(info['pairs'])} pairs")
-                # gc.collect() is deliberately NOT called per-pair here: a full
-                # generational collection scales with total heap size (which in
-                # a Forge process holding a loaded checkpoint can be large), so
-                # calling it once per A/B pair turned an O(pairs) loop into an
-                # O(pairs * heap_size) one. One collection every 32 pairs bounds
-                # memory growth without that per-iteration cost.
+                if processed == 1 or processed == len(pairs) or processed % 16 == 0:
+                    log(f"SVD progress: {processed}/{len(pairs)} pairs")
+                # gc.collect() is deliberately NOT called per-pair (cost scales with heap size);
+                # one collection every 32 pairs bounds memory growth.
                 if processed % 32 == 0:
                     gc.collect()
 
             metadata["ss_network_dim"] = str(target_rank)
-            metadata["ss_network_alpha"] = new_alpha
-            metadata["modelspec.architecture"] = metadata.get("modelspec.architecture", "krea2/lora")
-            metadata["modelspec.title"] = metadata.get("modelspec.title", "")
+            metadata["ss_network_alpha"] = _fmt_alpha(new_meta_alpha)
+            metadata.setdefault("modelspec.architecture", "krea2/lora")
 
         if total_energy > 0:
             energy_pct = 100.0 * kept_energy / total_energy
@@ -584,7 +710,7 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
             energy_pct = 100.0
         log(f"SVD energy retained: {energy_pct:.4f}%")
         log(f"Saving: {output_path}")
-        safetensors.torch.save_file(out_tensors, output_path, metadata=metadata)
+        _save_atomic(out_tensors, output_path, metadata)
     finally:
         del out_tensors
         gc.collect()
@@ -594,7 +720,7 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
     status = (f"Success (Krea2 LoRA SVD resized)\n"
               f"Input: {os.path.basename(model_path)}\n"
               f"Rank: {source_rank} -> {target_rank}\n"
-              f"Pairs: {len(info['pairs'])}\n"
+              f"Pairs: {len(pairs)}\n"
               f"Original size: {_mb(before_bytes):.2f} MiB\n"
               f"New size: {_mb(after_bytes):.2f} MiB ({reduction:.1f}% smaller)\n"
               f"SVD energy retained: {energy_pct:.4f}%\n"

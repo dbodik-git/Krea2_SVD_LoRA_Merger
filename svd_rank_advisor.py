@@ -3,7 +3,7 @@ import os
 import torch
 import safetensors
 
-from forge_neo_lora_core import inspect_svd_krea2_lora
+from forge_neo_lora_core import inspect_svd_krea2_lora, read_pair_alphas
 
 DEFAULT_RANKS = (4, 8, 12, 16, 20, 24, 28, 32)
 ENERGY_TARGETS = (
@@ -53,6 +53,9 @@ def analyze_svd_rank_profile(model_path, device="cpu", log=lambda _message: None
 
     with torch.inference_mode():
         with safetensors.safe_open(model_path, framework="pt", device="cpu") as f:
+            # Energy is measured on the real update (alpha/rank) * B@A, so layers with
+            # different alpha are weighted the same way the resizer weights them.
+            pair_alphas = read_pair_alphas(f, pairs, info["metadata"], source_rank)
             for processed, (a_key, b_key) in enumerate(pairs, start=1):
                 a_orig = f.get_tensor(a_key)
                 b_orig = f.get_tensor(b_key)
@@ -67,12 +70,17 @@ def analyze_svd_rank_profile(model_path, device="cpu", log=lambda _message: None
                 core = rb @ ra.transpose(0, 1)
                 singular_values = torch.linalg.svdvals(core)
 
-                s2 = singular_values.square().to(dtype=torch.float64)
+                scale = pair_alphas[a_key][1] / source_rank
+                s2 = singular_values.square().to(dtype=torch.float64) * (scale * scale)
                 cumulative = torch.cumsum(s2, dim=0)
                 total = float(cumulative[-1].item()) if cumulative.numel() else 0.0
                 total_energy += total
                 max_rank = min(source_rank, cumulative.numel())
                 energy_by_rank[1:max_rank + 1] += cumulative[:max_rank].cpu()
+                if 0 < max_rank < source_rank:
+                    # Layer has fewer singular values than the source rank: it is already
+                    # fully represented, so it keeps contributing its total at higher ranks.
+                    energy_by_rank[max_rank + 1:] += float(cumulative[max_rank - 1].item())
 
                 del a_orig, b_orig, a, b, qb, rb, qa, ra, core, singular_values, s2, cumulative
                 if processed == 1 or processed == total_pairs or processed % 16 == 0:
