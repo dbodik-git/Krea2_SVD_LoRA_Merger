@@ -1,7 +1,7 @@
 
-# Krea2 SVD LoRA Merger
+# Krea2 LoRA Workbench
 
-Merge several LoRA files into one and re-pack the result to a uniform rank with SVD. Runs entirely on the CPU, never touches your source files, and comes with a small GUI and a command-line mode.
+A unified desktop workbench for Krea2 LoRAs: weighted merging, rank reduction with SVD, structural stripping, and file analysis. The GUI puts the Merger and LoRA Tools on separate tabs in one Tkinter window. Heavy GUI operations share a single task lock, so only one merge / resize / strip / analysis job runs at a time. The original merger command-line interface remains available.
 
 Typical use: you have three Krea2 LoRAs (a style, a character, a detail LoRA) and want a single `.safetensors` file with fixed coefficients, instead of stacking them at generation time.
 
@@ -20,7 +20,12 @@ Typical use: you have three Krea2 LoRAs (a style, a character, a detail LoRA) an
   - dry-run mode validates everything without writing.
 - **Reports the truncation error** (mean / max relative Frobenius error per layer) so you can judge whether the target rank is high enough.
 - **Forge Neo user metadata JSON:** reads each input LoRA's sidecar `.json`, combines `activation text` and `negative text` phrases (case-insensitive deduplication), averages available `preferred weight` values, and writes a Forge-compatible six-field JSON beside the merged output. Missing input JSON files are skipped. Existing output JSON is protected unless `--overwrite` is enabled.
-- **Modern GUI** built on [ttkbootstrap](https://github.com/israel-dryer/ttkbootstrap) with switchable themes, live log and progress indicator. Falls back to plain `tkinter.ttk` if ttkbootstrap is not installed.
+- **Unified GUI** with **LoRA Merger** and **LoRA Tools** tabs in one window. The merger keeps its existing workflow, theme selector, validation and live log.
+- **LoRA Tools** includes SVD Resize, structural stripping, and analysis. It imports the standalone processing core from `forge_neo_lora_core.py`; no Forge Neo or Gradio modules are required.
+- **Serialized work:** a shared task gate prevents two memory-heavy operations from running simultaneously. The active job is allowed to finish before the window can close.
+- **CPU-first SVD:** the integrated SVD resizer explicitly selects CPU, avoiding CUDA / VRAM use by default.
+- **Output protection:** LoRA Tools refuses to overwrite an existing output and never uses the selected source path as its output.
+- **Memory note:** the structural stripper and SVD resizer materialize output tensors in RAM. Large LoRAs can require substantial memory; close other memory-heavy applications and process one file at a time.
   
 <img width="918" height="1043" alt="Screen-2026-11-25_15-13-31" src="https://github.com/user-attachments/assets/c51c3b02-0705-41dd-9b33-5dab02291963" />
 
@@ -49,6 +54,10 @@ Run the script without arguments:
 python Krea2_SVD_LoRA_Merger.py
 ```
 
+The window opens with two tabs: **LoRA Merger** and **LoRA Tools**.
+
+#### LoRA Merger
+
 1. Click **Add files...** and pick your LoRAs. Each file is checked on the spot; problems are explained in a dialog.
 2. Set a **coefficient** for every LoRA (default `1.0`).
 3. Choose the **output file** (it must end in `.safetensors`), **target rank**, **dtype** and **CPU threads** (default 6; choose 1–20).
@@ -57,6 +66,19 @@ python Krea2_SVD_LoRA_Merger.py
 6. Click **Run merger** and watch the log. Click **Cancel** to stop a running merge (see [Cancelling](#cancelling)).
 
 Use the theme selector in the bottom-right corner to change the look. The default theme is set by `DEFAULT_THEME` at the top of the script.
+
+#### LoRA Tools
+
+Select a `.safetensors` file at the top, then use one of the two inner tabs:
+
+- **SVD Resize:** inspect the Krea2 layout and rank, then choose a target rank and alpha handling. The integrated UI always passes `device="cpu"`; it does not use CUDA. The default output suffix is `_SVD_r{rank}`.
+- **Structural Stripper:** choose one of the available Krea2 profiles (Max, Balanced, Compact, or Light), then run the stripper. The default suffix is `_stripped`.
+- **Analyze:** inspect the tensor groups, dtypes, sizes, rank and metadata without writing a new file.
+- **Dry run:** enable the shared dry-run checkbox to estimate / validate an operation without creating an output.
+
+The integrated tools are based on `forge_neo_lora_core.py`, not the Forge Neo / Gradio script adapter. They run in a worker thread and stream messages to the LoRA Tools log. A shared task lock serializes operations across both main tabs. The LoRA Tools tab currently has no force-stop button; let an active operation finish before closing the workbench.
+
+**RAM warning:** CPU-only does not mean low-memory. Structural stripping retains the selected tensors in memory before saving, and SVD also builds an output tensor set. Large source files may need several gigabytes of free RAM. The app prevents concurrent jobs, but it cannot guarantee that every large LoRA will fit in available memory.
 
 ### Command line
 
