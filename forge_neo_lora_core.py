@@ -38,8 +38,17 @@ def _noop_logger(_message):
     pass
 
 
-_A_SUFFIX = ".lora_A.weight"
+_A_SUFFIXES = (".lora_A.weight", ".lora_down.weight")
+_B_SUFFIXES = (".lora_B.weight", ".lora_up.weight")
+_PAIR_SUFFIXES = tuple(zip(_A_SUFFIXES, _B_SUFFIXES))
 _ALPHA_SUFFIXES = (".alpha", ".lora_alpha")
+
+
+def _pair_stem(a_key):
+    for suffix in _A_SUFFIXES:
+        if a_key.endswith(suffix):
+            return a_key[:-len(suffix)]
+    raise ValueError(f"Unrecognized LoRA A/down key: {a_key}")
 ALPHA_MODES = ("match_rank", "keep_ratio", "preserve_alpha")
 
 
@@ -102,7 +111,7 @@ def read_pair_alphas(handle, pairs, metadata, source_rank):
     keys = set(handle.keys())
     result = {}
     for a_key, _b_key in pairs:
-        stem = a_key[:-len(_A_SUFFIX)]
+        stem = _pair_stem(a_key)
         alpha_key = next((stem + suffix for suffix in _ALPHA_SUFFIXES if stem + suffix in keys), None)
         if alpha_key is None:
             result[a_key] = (None, meta_alpha)
@@ -407,14 +416,21 @@ def strip_krea2_lora(model_path, output_suffix=LORA_OUTPUT_SUFFIX, risk_threshol
 
 
 def _find_lora_pairs(keys):
+    """Find paired PEFT A/B or Kohya down/up factors.
+
+    Both conventions store A/down as (rank, in_features) and B/up as
+    (out_features, rank), so the SVD implementation can use one canonical
+    matrix orientation without transposing or renaming tensor data.
+    """
     key_set = set(keys)
     pairs = []
-    for key in keys:
-        if not key.endswith('.lora_A.weight'):
-            continue
-        b_key = key[:-len('.lora_A.weight')] + '.lora_B.weight'
-        if b_key in key_set:
-            pairs.append((key, b_key))
+    for a_suffix, b_suffix in _PAIR_SUFFIXES:
+        for key in keys:
+            if not key.endswith(a_suffix):
+                continue
+            b_key = key[:-len(a_suffix)] + b_suffix
+            if b_key in key_set:
+                pairs.append((key, b_key))
     return pairs
 
 
@@ -437,11 +453,16 @@ def _krea2_layout_for_pairs(pairs):
         k.startswith(("transformer.transformer_blocks.", "transformer.text_fusion."))
         for k in pair_keys
     )
+    # Kohya-style Krea2 exports flatten module paths into underscores.
+    has_kohya_unet = any(k.startswith("lora_unet_blocks_") for k in pair_keys)
+    has_kohya_txtfusion = any(k.startswith("lora_unet_txtfusion_") for k in pair_keys)
 
-    # A single known namespace is enough; mixed layouts are also accepted
-    # because some converted files can contain both families.
-    if has_transformer and has_diffusion:
+    # A single known namespace is enough; mixed layouts are also accepted.
+    families = sum(bool(x) for x in (has_transformer, has_diffusion, has_kohya_unet, has_kohya_txtfusion))
+    if families > 1:
         return "krea2/mixed"
+    if has_kohya_unet or has_kohya_txtfusion:
+        return "krea2/kohya"
     if has_transformer:
         return "krea2/transformer"
     if has_diffusion:
@@ -475,8 +496,9 @@ def inspect_svd_krea2_lora(model_path):
         raise RuntimeError("No lora_A/lora_B pairs were found.")
 
     paired_keys = {k for pair in pairs for k in pair}
+    factor_suffixes = _A_SUFFIXES + _B_SUFFIXES
     orphans = sorted(k for k in keys
-                     if k.endswith((".lora_A.weight", ".lora_B.weight")) and k not in paired_keys)
+                     if k.endswith(factor_suffixes) and k not in paired_keys)
     if orphans:
         raise RuntimeError(
             f"{len(orphans)} unpaired lora_A/lora_B tensors (for example {orphans[:3]}). "
@@ -485,8 +507,8 @@ def inspect_svd_krea2_lora(model_path):
     layout = _krea2_layout_for_pairs(pairs)
     if layout is None:
         raise RuntimeError(
-            "A/B LoRA pairs were found, but their key layout is not a recognized Krea2 layout. "
-            "Expected diffusion_model.blocks/txtfusion or transformer.transformer_blocks/text_fusion namespaces."
+            "LoRA factor pairs were found, but their key layout is not a recognized Krea2 layout. "
+            "Expected diffusion_model/transformer namespaces or Kohya lora_unet_blocks_/lora_unet_txtfusion_ keys."
         )
 
     ranks = []
