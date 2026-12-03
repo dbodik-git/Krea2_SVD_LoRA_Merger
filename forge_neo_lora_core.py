@@ -1,4 +1,7 @@
-"""Standalone Krea2 LoRA processing core.\n\nVendored from https://github.com/dbodik-git/forge-neo-krea2-lora-tools/.\n"""
+"""Standalone Krea2 LoRA processing core.
+
+Vendored from https://github.com/dbodik-git/forge-neo-krea2-lora-tools/.
+"""
 
 import os
 import gc
@@ -38,8 +41,8 @@ def _noop_logger(_message):
     pass
 
 
-_A_SUFFIXES = (".lora_A.weight", ".lora_down.weight")
-_B_SUFFIXES = (".lora_B.weight", ".lora_up.weight")
+_A_SUFFIXES = (".lora_A.weight", ".lora_down.weight", ".lora_A.default.weight")
+_B_SUFFIXES = (".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight")
 _PAIR_SUFFIXES = tuple(zip(_A_SUFFIXES, _B_SUFFIXES))
 _ALPHA_SUFFIXES = (".alpha", ".lora_alpha")
 
@@ -49,6 +52,8 @@ def _pair_stem(a_key):
         if a_key.endswith(suffix):
             return a_key[:-len(suffix)]
     raise ValueError(f"Unrecognized LoRA A/down key: {a_key}")
+
+
 ALPHA_MODES = ("match_rank", "keep_ratio", "preserve_alpha")
 
 
@@ -83,8 +88,14 @@ def _save_atomic(tensors, output_path, metadata):
         if os.name == "nt":
             os.rename(temp, output_path)
         else:
-            os.link(temp, output_path)
-            os.unlink(temp)
+            try:
+                os.link(temp, output_path)
+                os.unlink(temp)
+            except OSError:
+                # Filesystem without hard links (exFAT/FAT32, some network shares).
+                if os.path.exists(output_path):
+                    raise FileExistsError(f"Output already exists; it will not be overwritten:\n{output_path}")
+                os.rename(temp, output_path)
         temp = None
     finally:
         if temp is not None and os.path.exists(temp):
@@ -102,19 +113,13 @@ def read_pair_alphas(handle, pairs, metadata, source_rank):
     A per-module ``.alpha`` / ``.lora_alpha`` tensor wins; otherwise the file-level
     ``ss_network_alpha`` metadata; otherwise alpha = rank (scale 1).
     """
-    try:
-        meta_alpha = float((metadata or {}).get("ss_network_alpha"))
-        if not math.isfinite(meta_alpha) or meta_alpha <= 0:
-            meta_alpha = float(source_rank)
-    except (TypeError, ValueError):
-        meta_alpha = float(source_rank)
     keys = set(handle.keys())
     result = {}
     for a_key, _b_key in pairs:
         stem = _pair_stem(a_key)
         alpha_key = next((stem + suffix for suffix in _ALPHA_SUFFIXES if stem + suffix in keys), None)
         if alpha_key is None:
-            result[a_key] = (None, meta_alpha)
+            result[a_key] = (None, float(source_rank))
             continue
         tensor = handle.get_tensor(alpha_key)
         if tensor.numel() != 1:
@@ -124,6 +129,19 @@ def read_pair_alphas(handle, pairs, metadata, source_rank):
             raise RuntimeError(f"Invalid alpha value {value} at {alpha_key}.")
         result[a_key] = (alpha_key, value)
     return result
+
+
+def metadata_alpha_mismatch(pair_alphas, metadata, source_rank):
+    """Return the metadata alpha if alpha-less pairs exist and it disagrees with alpha = rank."""
+    if not any(k is None for k, _v in pair_alphas.values()):
+        return None
+    try:
+        meta_alpha = float((metadata or {}).get("ss_network_alpha"))
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(meta_alpha) and abs(meta_alpha - source_rank) > 1e-9:
+        return meta_alpha
+    return None
 
 
 def _mb(v):
@@ -324,7 +342,7 @@ def analyze_krea2_lora(model_path, log=_noop_logger):
     if is_krea2:
         lines.extend(["", "Use SVD Resize to reduce LoRA rank while preserving the strongest components."])
     else:
-        lines.extend(["", f"This file does not contain the expected Krea2 txtfusion signature."])
+        lines.extend(["", "This file does not contain the expected Krea2 txtfusion signature."])
     status = "\n".join(lines)
     log(status)
     return status
@@ -642,9 +660,13 @@ def svd_resize_krea2_lora(model_path, target_rank, alpha_mode="match_rank", dry_
     scale_text = (f"{hi:.6g}" if hi - lo <= 1e-9 * max(1.0, hi) else f"{lo:.6g} .. {hi:.6g}")
     has_alpha_tensors = any(k is not None for k, _v in pair_alphas.values())
     try:
-        meta_alpha_src = float(info["alpha"])
+        meta_alpha_src = float(info["alpha"]) if has_alpha_tensors else float(source_rank)
     except (TypeError, ValueError):
         meta_alpha_src = float(source_rank)
+    mismatch = metadata_alpha_mismatch(pair_alphas, info["metadata"], source_rank)
+    if mismatch is not None:
+        log(f"WARNING: some pairs have no alpha tensors, so scale 1 (alpha = rank) is assumed, but metadata says "
+            f"ss_network_alpha={mismatch:g}. Most loaders ignore that metadata; the result keeps the assumed scale.")
 
     fold_scale = alpha_mode == "match_rank"
     if alpha_mode == "match_rank":

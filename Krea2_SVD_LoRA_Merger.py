@@ -260,27 +260,6 @@ def load_lora(path, torch, load_file, target_rank, lokr_full_rank=False, metadat
     return mods
 
 
-def repack(A_cat, B_cat, target_rank, torch):
-    # B=Qb Rb and A.T=Qa Ra, so BA=Qb (Rb Ra.T) Qa.T.
-    A, B = A_cat.float(), B_cat.float()
-    Qb, Rb = torch.linalg.qr(B, mode="reduced")
-    Qa, Ra = torch.linalg.qr(A.T, mode="reduced")
-    core = Rb @ Ra.T
-    U, S, Vh = torch.linalg.svd(core, full_matrices=False)
-    k = min(target_rank, int(S.numel()))
-    root = torch.sqrt(torch.clamp(S[:k], min=0))
-    Bk = (Qb @ U[:, :k]) * root.unsqueeze(0)
-    Ak = root.unsqueeze(1) * (Vh[:k, :] @ Qa.T)
-    Bout = B.new_zeros((B.shape[0], target_rank))
-    Aout = A.new_zeros((target_rank, A.shape[1]))
-    if k:
-        Bout[:, :k] = Bk
-        Aout[:k, :] = Ak
-    norm = torch.linalg.vector_norm(S)
-    err = 0.0 if float(norm.item()) == 0 else float((torch.linalg.vector_norm(S[k:]) / norm).item())
-    return Aout, Bout, err, int(S.numel())
-
-
 def repack_ex(A_cat, B_cat, target_rank, torch):
     """Like repack() but also returns norms: (A, B, rel_err, core_rank, total_norm, tail_norm).
 
@@ -661,6 +640,20 @@ def _print_run_diagnostics(status, elapsed_seconds, cpu_threads, monitor):
     print("  This is process memory, not total system RAM; sampled peak uses a 50 ms interval.")
 
 
+def _verify_saved(temp, expected, torch, safe_open):
+    """Check keys, shapes and finiteness one tensor at a time (no second full copy in RAM)."""
+    with safe_open(str(temp), framework="pt", device="cpu") as handle:
+        if set(handle.keys()) != set(expected):
+            raise RuntimeError("Serialized keys differ from in-memory keys.")
+        for key in handle.keys():
+            t = handle.get_tensor(key)
+            if tuple(t.shape) != tuple(expected[key].shape):
+                raise RuntimeError(f"Serialized shape mismatch: {key}")
+            if not torch.isfinite(t.float()).all():
+                raise RuntimeError(f"Non-finite serialized tensor: {key}")
+            del t
+
+
 def merge_loras_matrix_free(args, torch, safe_open, load_file, save_file,
                             inputs, output, write_json, output_json, check_cancel):
     """Merge one module at a time through an implicit LoKr/LoRA operator."""
@@ -853,14 +846,7 @@ def merge_loras_matrix_free(args, torch, safe_open, load_file, save_file,
         os.close(fd)
         temp = Path(name)
         save_file(out, str(temp), metadata=metadata)
-        check = load_file(str(temp), device="cpu")
-        if set(check) != set(out):
-            raise RuntimeError("Serialized keys differ from in-memory keys.")
-        for key, tensor in check.items():
-            if tuple(tensor.shape) != tuple(out[key].shape):
-                raise RuntimeError(f"Serialized shape mismatch: {key}")
-            if not torch.isfinite(tensor.float()).all():
-                raise RuntimeError(f"Non-finite serialized tensor: {key}")
+        _verify_saved(temp, out, torch, safe_open)
         if output.exists() and not args.overwrite:
             raise FileExistsError(f"Output appeared during processing: {output}")
         os.replace(str(temp), str(output))
@@ -1100,11 +1086,7 @@ def _merge_loras_impl(args=None):
         fd, name = tempfile.mkstemp(prefix=output.name+".", suffix=".tmp.safetensors", dir=str(output.parent))
         os.close(fd); temp = Path(name)
         save_file(out, str(temp), metadata=metadata)
-        check = load_file(str(temp), device="cpu")
-        if set(check) != set(out): raise RuntimeError("Serialized keys differ from in-memory keys.")
-        for key, t in check.items():
-            if tuple(t.shape) != tuple(out[key].shape): raise RuntimeError(f"Serialized shape mismatch: {key}")
-            if not torch.isfinite(t.float()).all(): raise RuntimeError(f"Non-finite serialized tensor: {key}")
+        _verify_saved(temp, out, torch, safe_open)
         if output.exists() and not args.overwrite: raise FileExistsError(f"Output appeared during processing: {output}")
         os.replace(str(temp), str(output)); temp = None
     finally:
@@ -1360,10 +1342,16 @@ class Krea2MergerGUI:
         try:
             while True:
                 item = self.msg_queue.get_nowait()
-                if item[0] == "log":
-                    self.append_raw(item[1])
-                elif item[0] == "done":
-                    self.finish_run(item[1], item[2])
+                try:
+                    if item[0] == "log":
+                        self.append_raw(item[1])
+                    elif item[0] == "done":
+                        self.finish_run(item[1], item[2])
+                except tk.TclError:
+                    raise
+                except Exception:
+                    # Never let one bad item stop the pump (the log would freeze).
+                    traceback.print_exc()
         except queue.Empty:
             pass
         except tk.TclError:
@@ -1766,8 +1754,17 @@ if __name__ == "__main__":
         try:
             launch_gui()
         except Exception as exc:
-            print(f"Could not start GUI: {exc}", file=sys.stderr)
-            traceback.print_exc()
+            details = traceback.format_exc()
+            if sys.stderr:
+                print(f"Could not start GUI: {exc}", file=sys.stderr)
+                print(details, file=sys.stderr)
+            try:
+                if HAVE_TK:
+                    _r = tk.Tk(); _r.withdraw()
+                    messagebox.showerror("Could not start GUI", details[-1800:])
+                    _r.destroy()
+            except Exception:
+                pass
             sys.exit(1)
     else:
         # --help and argument errors exit here, before any "press Enter" prompt.
