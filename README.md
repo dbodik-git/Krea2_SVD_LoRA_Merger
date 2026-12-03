@@ -19,6 +19,9 @@ Typical merger use: combine a style LoRA, a character LoRA, and a detail LoRA in
 - **Output protection:** source files are not modified. LoRA Tools refuses to use the source as its output or overwrite an existing output. It saves through a temporary file and verifies the serialized tensor keys before publishing the result.
 - **Serialized work:** the Merger and LoRA Tools share a task lock, so merge, SVD, strip, and analysis jobs do not run simultaneously.
 - **Optional themed GUI:** `ttkbootstrap` provides the theme selector and colored controls. Without it, the GUI falls back to standard Tkinter ttk widgets.
+  
+<img width="912" height="1113" alt="screen1" src="https://github.com/user-attachments/assets/e149a4cd-bb35-4481-89b9-1bbee977ab94" />
+<img width="902" height="1108" alt="screen2" src="https://github.com/user-attachments/assets/94a3e237-a34e-428c-afbd-40a13de69fcc" />
 
 **Memory note:** CPU-only does not mean low-memory. The standard merger loads the selected input payloads into RAM. SVD Resize and Structural Stripper also build output tensors in RAM. Matrix-free LoKr mode reduces source-payload and Kronecker-expansion memory, but output factors and runtime workspaces still use RAM. Large files may need several gigabytes of free memory.
 
@@ -111,6 +114,9 @@ Per-module `.alpha` / `.lora_alpha` tensors are rewritten consistently. If per-m
 #### Structural Stripper
 
 Structural Stripper is a Krea2-specific tensor-removal tool, not a generic LoRA optimizer. It currently requires the expected `diffusion_model.txtfusion.` Krea2 signature. If that signature is absent, the operation is skipped and no output is created.
+
+The original Krea2 LoRA stripping approach was developed by **Winnougan** in [Krea2_LoRA_Stripper](https://github.com/Winnougan/Krea2_LoRA_Stripper).
+That project credits [**Puppet_Master**](https://civitai.red/user/Puppet_Master) on Civitai Red as the original source of the technique/code for reducing Krea 2 LoRA file sizes by removing diffusion/DIT weights while retaining the text-fusion layers. Original source: [Puppet_Master on Civitai Red](https://civitai.red/models/2742336/nsfw-krea2-low-vram?modelVersionId=3089248)
 
 Available profiles:
 
