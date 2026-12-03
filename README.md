@@ -1,4 +1,4 @@
-# Krea2 LoRA Workbench
+# Krea2 LoRA Merger
 
 A CPU-based desktop workbench for inspecting and processing Krea2 LoRAs. The GUI combines the original weighted LoRA Merger with a separate **LoRA Tools** tab for SVD rank reduction, rank recommendations, structural analysis, and structural stripping.
 
