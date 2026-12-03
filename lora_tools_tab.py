@@ -8,7 +8,21 @@ import queue
 import threading
 import traceback
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import filedialog, messagebox
+
+# Match the Merger tab's ttkbootstrap widget layer so nested-tab buttons
+# can use the same semantic colour variants.
+try:
+    import ttkbootstrap as ttk
+    HAVE_BOOTSTRAP = True
+except ImportError:
+    from tkinter import ttk
+    HAVE_BOOTSTRAP = False
+
+
+def bs(style):
+    """Return ttkbootstrap button styling, or nothing for plain tkinter ttk."""
+    return {"bootstyle": style} if HAVE_BOOTSTRAP else {}
 
 from forge_neo_lora_core import (
     analyze_krea2_lora,
@@ -89,7 +103,7 @@ class LoRAToolsTab:
         file_box.columnconfigure(0, weight=1)
         self.path_entry = ttk.Entry(file_box, textvariable=self.input_path)
         self.path_entry.grid(row=0, column=0, sticky="ew")
-        self.browse_button = ttk.Button(file_box, text="Browse…", command=self._browse)
+        self.browse_button = ttk.Button(file_box, text="Browse…", command=self._browse, **bs("primary"))
         self.browse_button.grid(row=0, column=1, padx=(8, 0))
         ttk.Label(file_box, text="The original file is never selected as an output. Existing output files are protected.",
                   wraplength=760).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
@@ -116,12 +130,12 @@ class LoRAToolsTab:
                   wraplength=650, justify="left").grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
         svd_actions = ttk.Frame(svd)
         svd_actions.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.inspect_button = ttk.Button(svd_actions, text="Analyze & recommend rank", command=self._analyze_svd)
+        self.inspect_button = ttk.Button(svd_actions, text="Analyze & recommend rank", command=self._analyze_svd, **bs("info"))
         self.inspect_button.pack(side=tk.LEFT)
         self.apply_button = ttk.Button(svd_actions, text="Apply recommended rank", command=self._apply_recommended,
-                                       state="disabled")
+                                       state="disabled", **bs("success"))
         self.apply_button.pack(side=tk.LEFT, padx=(8, 0))
-        self.svd_button = ttk.Button(svd_actions, text="Run SVD Resize", command=self._run_svd)
+        self.svd_button = ttk.Button(svd_actions, text="Run SVD Resize", command=self._run_svd, **bs("success"))
         self.svd_button.pack(side=tk.LEFT, padx=8)
 
         ttk.Label(strip, text="Profile:").grid(row=0, column=0, sticky="w", pady=4)
@@ -133,9 +147,9 @@ class LoRAToolsTab:
         ttk.Entry(strip, textvariable=self.risk_threshold, width=10).grid(row=2, column=1, sticky="w", padx=8)
         strip_actions = ttk.Frame(strip)
         strip_actions.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.strip_button = ttk.Button(strip_actions, text="Run Structural Stripper", command=self._run_strip)
+        self.strip_button = ttk.Button(strip_actions, text="Run Structural Stripper", command=self._run_strip, **bs("danger"))
         self.strip_button.pack(side=tk.LEFT)
-        self.analyze_strip_button = ttk.Button(strip_actions, text="Analyze structure", command=self._analyze_strip)
+        self.analyze_strip_button = ttk.Button(strip_actions, text="Analyze structure", command=self._analyze_strip, **bs("info-outline"))
         self.analyze_strip_button.pack(side=tk.LEFT, padx=(8, 0))
         ttk.Label(strip, text="Analysis and stripping share the same task lock as the Merger tab.",
                   wraplength=650).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
